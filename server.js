@@ -284,6 +284,23 @@ async function processJob(job, opts = {}) {
 function progress(job, text) { if (!job.callback || /^http:\/\/x$/.test(job.callback)) return; fetch(`${job.callback}/highlights/progress`, { method: 'POST', headers: { 'X-Webhook-Secret': SECRET, 'Content-Type': 'application/json' }, body: JSON.stringify({ scheduleId: job.scheduleId, text }) }).catch(() => {}); log(`[${job.scheduleId}] ${text}`); }
 async function report(job, body) { await fetch(`${job.callback}/highlights/done`, { method: 'POST', headers: { 'X-Webhook-Secret': SECRET, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(e => log('report:', e.message)); }
 
+// ── 📸 podcast → pionowy film na Instagram (okładka + fala dźwięku) ─────────
+async function igVideo(audio, cover, out) {
+  const fc = `[1:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=30:4,eq=brightness=-0.06[bg];[1:v]scale=720:720:force_original_aspect_ratio=decrease[cv];[bg][cv]overlay=(W-w)/2:200[b1];[0:a]aresample=24000,showwaves=s=640x180:mode=cline:rate=24:colors=white,format=rgba,colorkey=black:0.05:0[wv];[b1][wv]overlay=(W-w)/2:990:shortest=1,format=yuv420p[v]`;
+  await run('ffmpeg', ['-y', '-i', audio, '-loop', '1', '-framerate', '24', '-i', cover, '-filter_complex', fc, '-map', '[v]', '-map', '0:a', '-t', '890', '-r', '24', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-maxrate', '700k', '-bufsize', '1400k', '-g', '48', '-c:a', 'aac', '-b:a', '96k', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', '-shortest', out], { timeout: 40 * 60e3 });
+  return out;
+}
+let igChain = Promise.resolve();
+async function igJob(j) {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ig-')), H = { 'X-Webhook-Secret': SECRET }, url = `${j.callback}/ig/video?id=${encodeURIComponent(j.id)}`;
+  try {
+    for (const [k, f] of [['audio', 'a.mp3'], ['cover', 'c.jpg']]) { const r = await fetch(j[k], { signal: AbortSignal.timeout(120e3) }); if (!r.ok) throw new Error(`${k}: HTTP ${r.status}`); await fsp.writeFile(path.join(dir, f), Buffer.from(await r.arrayBuffer())); }
+    const out = await igVideo(path.join(dir, 'a.mp3'), path.join(dir, 'c.jpg'), path.join(dir, 'o.mp4')), r = await fetch(url, { method: 'POST', headers: { ...H, 'Content-Type': 'video/mp4' }, body: await fsp.readFile(out) });
+    if (!r.ok) throw new Error(`upload: ${r.status}`); log(`[ig ${j.id}] ✅`);
+  } catch (e) { log(`[ig ${j.id}] ❌`, e.message); await fetch(`${url}&error=${encodeURIComponent(e.message.slice(0, 180))}`, { method: 'POST', headers: H }).catch(() => {}); }
+  finally { await fsp.rm(dir, { recursive: true, force: true }).catch(() => {}); }
+}
+
 // ── kolejka i HTTP ──────────────────────────────────────────────
 const queue = []; let current = null;
 async function pump() { if (current || !queue.length) return; current = queue.shift(); progress(current, current.lang === 'pl' ? '▶ Start' : '▶ Started');
@@ -301,7 +318,13 @@ if (require.main === module) {
         queue.push(j); J(202, { ok: true, position: queue.length }); pump(); });
       return;
     }
+    if (req.method === 'POST' && req.url === '/ig-video') { // 📸 podcast → film na Instagram
+      if (!SECRET || req.headers['x-webhook-secret'] !== SECRET) return J(401, { error: 'Unauthorized' });
+      let b = ''; req.on('data', d => { b += d; if (b.length > 20000) req.destroy(); });
+      req.on('end', () => { let j; try { j = JSON.parse(b); } catch { return J(400, { error: 'bad json' }); } if (!j.id || !j.audio || !j.cover || !j.callback) return J(400, { error: 'id, audio, cover, callback required' }); J(202, { ok: true }); igChain = igChain.then(() => igJob(j)); });
+      return;
+    }
     J(404, { error: 'not found' });
   }).listen(PORT, () => log(`🎞️ clip server :${PORT} · gemini ${GKEYS.length ? 'on' : 'OFF'}`));
 }
-module.exports = { processJob, audioPeaks, loudness, judge };
+module.exports = { igVideo, processJob, audioPeaks, loudness, judge };
